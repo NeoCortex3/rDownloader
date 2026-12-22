@@ -1,0 +1,99 @@
+name: premium.to demo image
+
+# Demo-only (branch demo/premiumto-image): builds the patched rDownloader binary, packages the
+# premium.to plugin with an ephemeral key, pushes an image to GHCR and uploads its tar as a
+# release asset for hosts that cannot pull a private package. Never part of the upstream PR.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - demo/premiumto-image
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-web
+      - name: Build the web interface
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-tools 1.261.0
+        run: cargo install wasm-tools --version 1.261.0 --locked
+      - name: Build the patched rDownloader binary
+        run: cargo build --locked --profile release-test -p rdownloader
+      - name: Build rd-pack and the premium.to component
+        run: |
+          cargo build --locked --profile release-test -p rd-pack
+          scripts/build-plugins.sh --components-only premiumto
+      - name: Package the premium.to plugin with an ephemeral demo key
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir -p dist/docker/linux-amd64 dist/docker-demo
+          cp target/release-test/rdownloader dist/docker/linux-amd64/rdownloader
+          openssl genpkey -algorithm ED25519 -out /tmp/premiumto-demo.key
+          PUB="$(openssl pkey -in /tmp/premiumto-demo.key -pubout -outform DER | tail -c 32 | base64 -w0)"
+          echo "public_key=$PUB" >> "$GITHUB_OUTPUT"
+          sed 's/min_app_version = "1.63.0"/min_app_version = "1.62.0"/' \
+            plugins/premiumto/manifest.toml > /tmp/premiumto-manifest.toml
+          cat > /tmp/premiumto-defaults.toml <<EOF
+          manifest_version = 3
+          api_version = "0.12.0"
+          key_id = "premiumto-demo-v1"
+          public_key = "$PUB"
+
+          [metadata]
+          author = "DEGOYA.digital"
+          homepage = "https://rdownloader.net"
+          license = "GPL-3.0-or-later"
+          min_app_version = "1.62.0"
+          EOF
+          target/release-test/rd-pack plugin package \
+            --manifest /tmp/premiumto-manifest.toml \
+            --defaults /tmp/premiumto-defaults.toml \
+            --component target/wasm32-unknown-unknown/release/rd_plugin_premiumto.wasm \
+            --locales plugins/premiumto/locales \
+            --key /tmp/premiumto-demo.key \
+            --output dist/docker-demo/premiumto-0.1.0.rdplug
+          sed "s|__PREMIUMTO_DEMO_PUBLIC_KEY__|$PUB|" docker/premiumto-demo-entrypoint.sh \
+            > dist/docker-demo/premiumto-entrypoint.sh
+          chmod 0755 dist/docker-demo/premiumto-entrypoint.sh
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the demo image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.premiumto-demo
+          load: true
+          tags: ghcr.io/neocortex3/rdownloader-premiumto:demo
+          cache-from: type=gha,scope=premiumto-demo
+          cache-to: type=gha,scope=premiumto-demo,mode=max
+      - name: Publish the image to GHCR and as a release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          docker push ghcr.io/neocortex3/rdownloader-premiumto:demo
+          docker save ghcr.io/neocortex3/rdownloader-premiumto:demo | gzip -1 > rdownloader-premiumto-demo.tar.gz
+          if ! gh release view premiumto-demo >/dev/null 2>&1; then
+            gh release create premiumto-demo --prerelease --title "premium.to demo image" \
+              --notes "Demo image of the premium.to branch. Not a release."
+          fi
+          gh release upload premiumto-demo rdownloader-premiumto-demo.tar.gz --clobber

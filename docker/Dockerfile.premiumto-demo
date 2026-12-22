@@ -1,0 +1,9 @@
+# Demo-only image: the patched rDownloader binary on top of the current runtime image, with the
+# premium.to plugin package installed on start. Never part of the upstream pull request.
+FROM ghcr.io/degoya/rdownloader:latest
+COPY dist/docker/linux-amd64/rdownloader /usr/local/bin/rdownloader
+COPY dist/docker-demo/premiumto-0.1.0.rdplug /opt/premiumto/premiumto.rdplug
+COPY dist/docker-demo/premiumto-entrypoint.sh /usr/local/bin/premiumto-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/premiumto-entrypoint.sh && rdownloader --version
+ENTRYPOINT ["/usr/local/bin/premiumto-entrypoint.sh"]
+CMD ["serve"]
